@@ -332,7 +332,7 @@ func buildBalance(state State, m balanceMetrics, now time.Time, preview bool) ba
 }
 
 func (app *App) handleBalance(w http.ResponseWriter, r *http.Request) {
-	now := time.Now().UTC()
+	now := app.balanceNow().UTC()
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, buildBalance(app.store.Snapshot(), app.balanceMetrics(now), now, false))
 }
@@ -346,7 +346,7 @@ func (app *App) handleBalancePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer app.operationMu.Unlock()
-	now := time.Now().UTC()
+	now := app.balanceNow().UTC()
 	state := app.store.Snapshot()
 	v := buildBalance(state, app.balanceMetrics(now), now, true)
 	id, err := randomToken()
@@ -394,7 +394,7 @@ func (app *App) handleBalanceApply(w http.ResponseWriter, r *http.Request) {
 	app.balanceMu.Lock()
 	plan, ok := app.balancePlans[input.ID]
 	app.balanceMu.Unlock()
-	now := time.Now().UTC()
+	now := app.balanceNow().UTC()
 	if !ok || !now.Before(plan.View.ExpiresAt) {
 		writeError(w, 409, "План устарел. Рассчитайте балансировку заново.")
 		return

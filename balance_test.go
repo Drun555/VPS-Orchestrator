@@ -254,9 +254,11 @@ func TestBalancePreviewApplyAtomicPersistenceAndProviderOrder(t *testing.T) {
 	}
 }
 func TestBalanceRejectsStaleExpiredAndUnhealthyPlans(t *testing.T) {
+	now := time.Date(2026, time.November, 15, 12, 0, 0, 0, time.UTC)
 	for _, scenario := range []string{"assignment changed", "weight changed", "expired", "offline", "limit reached", "forecast changed", "restarted"} {
 		t.Run(scenario, func(t *testing.T) {
 			app := newTestApp(t, balanceFixture(6))
+			app.balanceNow = func() time.Time { return now }
 			plan := balancePreview(t, app)
 			switch scenario {
 			case "assignment changed":
@@ -265,10 +267,11 @@ func TestBalanceRejectsStaleExpiredAndUnhealthyPlans(t *testing.T) {
 				app.store.Update(func(s *State) error { s.Servers[1].BalanceWeight = 2; return nil })
 			case "expired":
 				p := app.balancePlans[plan.ID]
-				p.View.ExpiresAt = time.Now().Add(-time.Second)
+				p.View.ExpiresAt = now.Add(-time.Second)
 				app.balancePlans[plan.ID] = p
 			case "offline", "limit reached", "forecast changed":
 				app.traffic, _ = NewTraffic(filepath.Join(t.TempDir(), "traffic.json"), nil)
+				app.traffic.disk.StartedAt = now.AddDate(0, 0, -1)
 				if scenario == "offline" {
 					app.traffic.live["fi"] = trafficLive{Status: "offline"}
 				} else {
@@ -279,7 +282,7 @@ func TestBalanceRejectsStaleExpiredAndUnhealthyPlans(t *testing.T) {
 					if scenario == "forecast changed" {
 						bytes = int64(999e9)
 					}
-					app.traffic.disk.Buckets["new"] = trafficBucket{Day: time.Now().UTC().Truncate(24 * time.Hour), ServerID: "fi", TrafficBytes: TrafficBytes{Download: bytes}}
+					app.traffic.disk.Buckets["new"] = trafficBucket{Day: now.Truncate(24 * time.Hour), ServerID: "fi", TrafficBytes: TrafficBytes{Download: bytes}}
 				}
 			case "restarted":
 				app = NewApp(app.config, app.store)
@@ -288,6 +291,9 @@ func TestBalanceRejectsStaleExpiredAndUnhealthyPlans(t *testing.T) {
 			w := balanceApply(t, app, plan.ID)
 			if w.Code != 409 {
 				t.Fatal(w.Code, w.Body.String())
+			}
+			if scenario == "forecast changed" && !strings.Contains(w.Body.String(), "изменился остаток месячного лимита") {
+				t.Fatal("expected a monthly forecast conflict:", w.Body.String())
 			}
 			if !reflect.DeepEqual(before, app.store.Snapshot()) {
 				t.Fatal("stale plan partially mutated state")

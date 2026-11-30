@@ -30,12 +30,13 @@ type App struct {
 	operationMu  sync.Mutex
 	balanceMu    sync.Mutex
 	balancePlans map[string]balancePlan
+	balanceNow   func() time.Time
 	authMu       sync.Mutex
 	nextLogin    time.Time
 }
 
 func NewApp(config Config, store *Store) *App {
-	return &App{config: config, store: store, jobs: NewJobManager(), servers: SSHServerManager{}}
+	return &App{config: config, store: store, jobs: NewJobManager(), servers: SSHServerManager{}, balanceNow: time.Now}
 }
 
 func (app *App) Handler() http.Handler {
