@@ -32,13 +32,24 @@ func TestInstallerResumePreservesKeysAndClients(t *testing.T) {
 	}
 	write("/bin/apt-get", "#!/bin/sh\necho apt >>\"$FIXTURE/calls\"\n")
 	write("/bin/openssl", "#!/bin/sh\necho 0123456789abcdef\n")
-	write("/bin/chown", "#!/bin/sh\nexit 0\n")
+	write("/bin/chown", "#!/bin/sh\nprintf 'chown %s\\n' \"$*\" >>\"$FIXTURE/calls\"\n")
 	write("/bin/install", `#!/usr/bin/env bash
 args=()
 while (($#)); do case "$1" in -o|-g) shift 2;; *) args+=("$1");shift;; esac; done
 exec "$REAL_INSTALL" "${args[@]}"
 `)
-	write("/bin/systemctl", "#!/bin/sh\necho systemctl \"$@\" >>\"$FIXTURE/calls\"\n")
+	write("/bin/systemctl", `#!/bin/sh
+echo systemctl "$@" >>"$FIXTURE/calls"
+case "$*" in
+  'show --property=User --value xray.service'|'show --property=Group --value xray.service') echo xray ;;
+esac
+`)
+	write("/bin/runuser", `#!/bin/sh
+[ "$1 $2 $3 $4 $5" = '-u xray -g xray --' ] || exit 91
+echo xray-config-as-xray >>"$FIXTURE/calls"
+shift 5
+exec "$@"
+`)
 	write("/bin/ufw", "#!/bin/sh\nexit 0\n")
 	write("/bin/nginx", "#!/bin/sh\nexit 0\n")
 	write("/bin/sshd", `#!/bin/sh
@@ -103,12 +114,16 @@ printf key >"$FIXTURE/etc/letsencrypt/live/test.duckdns.org/privkey.pem"
 	script = strings.ReplaceAll(script, "[[ ${EUID:-$(id -u)} -eq 0 ]]", "true")
 	script = strings.NewReplacer("/opt/", root+"/opt/", "/run/", root+"/run/", "/usr/local/", root+"/usr/local/", "/etc/", root+"/etc/", "/root/", root+"/root/").Replace(script)
 	write("/bundle/setup.sh", script)
-	for _, file := range []string{"index.html", "uninstall.sh", "hooks/duckdns-auth.sh", "hooks/duckdns-cleanup.sh"} {
+	for _, file := range []string{"index.html", "uninstall.sh", "check-xray-config.sh", "hooks/duckdns-auth.sh", "hooks/duckdns-cleanup.sh"} {
 		data, err := deploymentFiles.ReadFile("deploy/" + file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		write("/bundle/"+file, string(data))
+		content := string(data)
+		if file == "check-xray-config.sh" {
+			content = strings.ReplaceAll(content, "/usr/local/", root+"/usr/local/")
+		}
+		write("/bundle/"+file, content)
 	}
 	write("/root/.ssh/authorized_keys", "ssh-ed25519 existing-owner-key\n")
 	run := func(wantSuccess bool, extra ...string) {
@@ -152,6 +167,9 @@ printf key >"$FIXTURE/etc/letsencrypt/live/test.duckdns.org/privkey.pem"
 	calls, _ := os.ReadFile(root + "/calls")
 	if strings.Count(string(calls), "keygen") != 1 || strings.Count(string(calls), "certbot\n") != 2 {
 		t.Fatalf("completed stages repeated: %s", calls)
+	}
+	if strings.Count(string(calls), "chown root:xray ") != 3 || strings.Count(string(calls), "xray-config-as-xray\n") != 3 {
+		t.Fatal("Xray config ownership and validation must use the service identity on each resume")
 	}
 	keys, _ := os.ReadFile(root + "/root/.ssh/authorized_keys")
 	if !strings.Contains(string(keys), "existing-owner-key") || strings.Count(string(keys), "new-key") != 1 {

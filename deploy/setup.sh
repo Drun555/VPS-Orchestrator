@@ -58,7 +58,7 @@ Supported operating systems:
 Required arguments:
   --site-template  file-hosting (default), syncthing, backup-vault, minecraft-worlds,
                    media-archive, dataset-hub, linux-mirror, render-relay,
-                   pioneer-archive, or putin-video.
+                   pioneer-archive, putin-video, or united-russia.
   --installation-id Persistent identifier provided by the orchestrator.
   --setup-ssh-key   Literal OpenSSH public key string. File paths are not read.
   --duckdns-token   DuckDNS account token used by Certbot DNS hooks.
@@ -142,7 +142,7 @@ parse_arguments() {
   done
 
   case "$SITE_TEMPLATE" in
-    file-hosting|syncthing|backup-vault|minecraft-worlds|media-archive|dataset-hub|linux-mirror|render-relay|pioneer-archive|putin-video) ;;
+    file-hosting|syncthing|backup-vault|minecraft-worlds|media-archive|dataset-hub|linux-mirror|render-relay|pioneer-archive|putin-video|united-russia) ;;
     *) die "Unknown site template." ;;
   esac
   [[ "$INSTALLATION_ID" =~ ^[a-zA-Z0-9-]+$ ]] || die "--installation-id is required (letters, digits, hyphens)."
@@ -227,7 +227,7 @@ install_assets() {
   local site_source
   case "$SITE_TEMPLATE" in
     file-hosting) site_source="${source_dir}/index.html" ;;
-    syncthing|backup-vault|minecraft-worlds|media-archive|dataset-hub|linux-mirror|render-relay|pioneer-archive|putin-video) site_source="${source_dir}/templates/${SITE_TEMPLATE}.html" ;;
+    syncthing|backup-vault|minecraft-worlds|media-archive|dataset-hub|linux-mirror|render-relay|pioneer-archive|putin-video|united-russia) site_source="${source_dir}/templates/${SITE_TEMPLATE}.html" ;;
     *) die "Unknown site template." ;;
   esac
   install -m 0644 "$site_source" "${INSTALL_DIR}/index.html.next"
@@ -300,7 +300,7 @@ configure_xray() {
   CURRENT_STAGE="Xray configuration"
   log "Writing Xray configuration..."
 
-  install -d -m 0750 -o root -g nogroup /usr/local/etc/xray
+  install -d -m 0750 -o root /usr/local/etc/xray
   # A crash after the atomic rename must not reset an existing client list.
   if ! jq -e '.inbounds[] | select(.tag == "vless-reality")' "$XRAY_CONFIG" >/dev/null 2>&1; then
   jq -n \
@@ -345,9 +345,6 @@ configure_xray() {
   /usr/local/bin/xray run -test -format json -config "${XRAY_CONFIG}.setup.tmp.json"
   mv "${XRAY_CONFIG}.setup.tmp.json" "$XRAY_CONFIG"
   fi
-  chown root:nogroup "$XRAY_CONFIG"
-  chmod 0640 "$XRAY_CONFIG"
-
   install -d -m 0755 /etc/systemd/system/xray.service.d
   cat >/etc/systemd/system/xray.service.d/vps-reality.conf <<EOF
 [Unit]
@@ -355,8 +352,6 @@ Wants=network-online.target nginx.service
 After=network-online.target nginx.service
 
 EOF
-
-  /usr/local/bin/xray run -test -format json -config "$XRAY_CONFIG"
 }
 
 update_dns() {
@@ -582,13 +577,14 @@ main() {
   run_stage install_xray
   generate_reality_keys
   run_stage configure_xray
+  CURRENT_STAGE="Xray configuration validation"
+  # Also repair permissions when resuming an installation with a saved checkpoint.
+  bash "$(dirname -- "${BASH_SOURCE[0]}")/check-xray-config.sh" setup
   run_stage obtain_certificate
   run_stage configure_nginx
   run_stage enable_services
   run_stage configure_firewall
   run_stage configure_ssh
-  # Validate again even if a previous run completed all checkpoints.
-  /usr/local/bin/xray run -test -format json -config "$XRAY_CONFIG"
   nginx -t
   systemctl start nginx.service xray.service certbot.timer
   systemctl is-active --quiet nginx.service xray.service certbot.timer

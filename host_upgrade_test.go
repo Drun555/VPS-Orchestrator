@@ -167,6 +167,72 @@ if [ -n "$UPGRADE_TEST_FAILURE" ] && [ "${!#}" = "$UPGRADE_TEST_FAILURE" ]; then
 	}
 }
 
+func TestXrayPreRebootConfigCheck(t *testing.T) {
+	script, err := deploymentFiles.ReadFile("deploy/check-xray-config.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		fileMode    string
+		readable    bool
+		invalid     bool
+		wantRepair  bool
+		wantStart   bool
+		wantFailure bool
+	}{
+		{name: "healthy", fileMode: "640", readable: true},
+		{name: "legacy", fileMode: "640", wantRepair: true, wantStart: true},
+		{name: "custom permissions", fileMode: "600", wantFailure: true},
+		{name: "invalid config", fileMode: "640", invalid: true, wantRepair: true, wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, "config.json")
+			fixtureWrite(t, dir, "/config.json", "{}", 0600)
+			fixtureWrite(t, dir, "/systemctl", `#!/bin/sh
+case "$*" in
+  'show --property=User --value xray.service'|'show --property=Group --value xray.service') echo xray ;;
+  'is-failed --quiet xray.service') exit 0 ;;
+  'start xray.service') touch "$FIXTURE/started" ;;
+  *) exit 91 ;;
+esac
+`, 0700)
+			fixtureWrite(t, dir, "/runuser", `#!/bin/sh
+[ "$1 $2 $3 $4 $5" = '-u xray -g xray --' ] || exit 91
+if [ "$6" = test ]; then
+  [ "$READABLE" = true ]
+else
+  [ "$INVALID" = false ] && { [ "$READABLE" = true ] || [ -e "$FIXTURE/repaired" ]; }
+fi
+`, 0700)
+			fixtureWrite(t, dir, "/stat", `#!/bin/sh
+case "$4" in
+  */config.json) echo "root:nogroup:$FILE_MODE" ;;
+  *) echo 'root:nogroup:750' ;;
+esac
+`, 0700)
+			fixtureWrite(t, dir, "/chgrp", `#!/bin/sh
+[ "$*" = "-- xray $FIXTURE $FIXTURE/config.json" ] || exit 91
+touch "$FIXTURE/repaired"
+`, 0700)
+			cmd := exec.Command("bash", "-s")
+			cmd.Stdin = strings.NewReader(strings.ReplaceAll(string(script), xrayConfigPath, configPath))
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FIXTURE="+dir,
+				"FILE_MODE="+tc.fileMode, fmt.Sprintf("READABLE=%t", tc.readable), fmt.Sprintf("INVALID=%t", tc.invalid))
+			if output, err := cmd.CombinedOutput(); (err != nil) != tc.wantFailure {
+				t.Fatalf("config check: %v\n%s", err, output)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "repaired")); (err == nil) != tc.wantRepair {
+				t.Fatalf("repair marker: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "started")); (err == nil) != tc.wantStart {
+				t.Fatalf("start marker: %v", err)
+			}
+		})
+	}
+}
+
 func TestWaitForHostRebootRequiresNewBootAndHealthyServices(t *testing.T) {
 	// The old SSH connection can still accept commands before the timer fires.
 	// A new boot with services still starting must not complete the job either.

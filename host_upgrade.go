@@ -24,7 +24,15 @@ apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confold --with-new
 
 const hostBootIDCommand = "cat /proc/sys/kernel/random/boot_id"
 const hostRebootCommand = "systemd-run --on-active=5s --timer-property=AccuracySec=1s /usr/bin/systemctl reboot"
-const hostPostRebootCommand = "set -eu; systemctl is-active --quiet xray; systemctl is-active --quiet nginx; " + hostBootIDCommand
+const hostServiceHealthCheck = `set -eu
+for service in xray nginx; do
+	if ! systemctl is-active --quiet "$service.service"; then
+		echo "Служба $service не запущена." >&2
+		exit 1
+	fi
+done
+`
+const hostPostRebootCommand = hostServiceHealthCheck + hostBootIDCommand
 
 func (SSHServerManager) UpgradePackages(ctx context.Context, server Server, waitForReboot bool, reporter *JobReporter) error {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Minute)
@@ -39,7 +47,17 @@ func (SSHServerManager) UpgradePackages(ctx context.Context, server Server, wait
 	if err := runSSHCommandInput(client, "bash -s", []byte(hostUpgradeScript), reporter); err != nil {
 		return fmt.Errorf("обновление пакетов завершилось ошибкой: %w", err)
 	}
+	xrayCheck, err := deploymentFiles.ReadFile("deploy/check-xray-config.sh")
+	if err != nil {
+		return err
+	}
+	if err := runSSHCommandInput(client, "systemctl daemon-reload && bash -s", xrayCheck, reporter); err != nil {
+		return fmt.Errorf("проверка конфигурации Xray перед перезагрузкой: %w", err)
+	}
 	remote := sshRemote{client: client}
+	if err := runSSHCommand(client, hostServiceHealthCheck, reporter); err != nil {
+		return fmt.Errorf("проверка служб перед перезагрузкой: %w", err)
+	}
 	bootID := ""
 	if waitForReboot {
 		output, err := remote.Run(hostBootIDCommand, nil)
