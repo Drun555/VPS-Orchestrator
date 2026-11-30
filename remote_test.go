@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -203,7 +204,7 @@ func newRemoteFixture(t *testing.T) (localRemote, Server, []User) {
 	fixtureWrite(t, dir, runtimePath+"/clients.lock", "", 0660)
 	fixtureWrite(t, dir, runtimePath+"/reality-public-key", "public", 0600)
 	fixtureWrite(t, dir, runtimePath+"/reality-short-id", "abcd", 0600)
-	fixtureWrite(t, dir, nginxSitePath, "server {\n location = /register {\n limit_except POST { deny all; }\n fastcgi_pass unix:/run/fcgiwrap.socket;\n }\n location / { return 404; }\n}\n", 0644)
+	fixtureWrite(t, dir, nginxSitePath, "server {\n server_name one.duckdns.org;\n location = /register {\n limit_except POST { deny all; }\n fastcgi_pass unix:/run/fcgiwrap.socket;\n }\n location / { return 404; }\n}\n", 0644)
 	fixtureWrite(t, dir, dropinPath, "[Unit]\nAfter=nginx.service\n[Service]\nExecStartPost=/opt/vps-reality/scripts/sync-users.sh\n", 0644)
 	fixtureWrite(t, dir, "/usr/local/bin/xray", "#!/bin/sh\ntest ! -f \"$FIXTURE/reject-config\"\n", 0700)
 	fixtureWrite(t, dir, "/bin/nginx", "#!/bin/sh\nexit 0\n", 0700)
@@ -222,7 +223,7 @@ func TestRemoteMigrationIdempotenceAndPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if links["u"].ClientID != "11111111-1111-4111-8111-111111111111" {
+	if links["u"].ClientID != "11111111-1111-4111-8111-111111111111" || !links["u"].WebSocket {
 		t.Fatal(links)
 	}
 	data, _ := os.ReadFile(remote.dir + xrayConfigPath)
@@ -230,7 +231,8 @@ func TestRemoteMigrationIdempotenceAndPreservation(t *testing.T) {
 		t.Fatal(string(data))
 	}
 	site, _ := os.ReadFile(remote.dir + nginxSitePath)
-	if strings.Contains(string(site), "fastcgi") || !strings.Contains(string(site), "return 404") {
+	if strings.Contains(string(site), "fastcgi") || !strings.Contains(string(site), "return 404") ||
+		strings.Count(string(site), "location = "+webSocketPath+" {") != 1 {
 		t.Fatal(string(site))
 	}
 	if _, err := reconcileRemote(remote, server, users, fixtureReporter()); err != nil {
@@ -240,9 +242,28 @@ func TestRemoteMigrationIdempotenceAndPreservation(t *testing.T) {
 	if strings.Count(string(log), "restart xray") != 1 {
 		t.Fatal("unnecessary restart", string(log))
 	}
-	var cfg map[string]any
+	var cfg struct {
+		Inbounds []struct {
+			Tag      string
+			Listen   string
+			Port     int
+			Settings struct{ Clients []remoteClient }
+		}
+	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		t.Fatal(err)
+	}
+	if len(cfg.Inbounds) != 2 || cfg.Inbounds[1].Tag != "vless-websocket" ||
+		cfg.Inbounds[1].Listen != "127.0.0.1" || cfg.Inbounds[1].Port != webSocketPort ||
+		!reflect.DeepEqual(cfg.Inbounds[1].Settings.Clients, []remoteClient{{ID: links["u"].ClientID, Email: "user"}}) {
+		t.Fatal("WebSocket inbound must use the authorized UUID without Vision")
+	}
+	if _, err := reconcileRemote(remote, server, nil, fixtureReporter()); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(remote.dir + xrayConfigPath)
+	if strings.Contains(string(data), links["u"].ClientID) {
+		t.Fatal("revoked client remains in an inbound")
 	}
 }
 func TestRemoteRollbackAndRetry(t *testing.T) {
@@ -263,6 +284,25 @@ func TestRemoteRollbackAndRetry(t *testing.T) {
 	}
 	if _, err := reconcileRemote(remote, server, users, fixtureReporter()); err != nil {
 		t.Fatal(err)
+	}
+}
+func TestWebSocketUpgradeRollsBackModernSite(t *testing.T) {
+	remote, server, users := newRemoteFixture(t)
+	fixtureWrite(t, remote.dir, runtimePath+"/installation-version", "2\n", 0600)
+	before, _ := os.ReadFile(remote.dir + xrayConfigPath)
+	siteBefore, _ := os.ReadFile(remote.dir + nginxSitePath)
+	fixtureWrite(t, remote.dir, "/fail-restart", "", 0600)
+	if _, err := reconcileRemote(remote, server, users, fixtureReporter()); err == nil {
+		t.Fatal("expected failed restart")
+	}
+	after, _ := os.ReadFile(remote.dir + xrayConfigPath)
+	siteAfter, _ := os.ReadFile(remote.dir + nginxSitePath)
+	if string(before) != string(after) || string(siteBefore) != string(siteAfter) {
+		t.Fatal("rollback lost original configuration")
+	}
+	links, err := reconcileRemote(remote, server, users, fixtureReporter())
+	if err != nil || !links["u"].WebSocket {
+		t.Fatal("retry did not enable WebSocket", err)
 	}
 }
 func TestRemoteValidationFailureDoesNotModifyLiveConfig(t *testing.T) {

@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	proxyProviderInterval = 3600
-	directRulesInterval   = 3600
+	proxyProviderInterval    = 3600
+	directRulesInterval      = 3600
+	realityClientFingerprint = "firefox"
 )
 
 // Sourced from the 463-package list published in:
@@ -493,6 +494,7 @@ type mihomoProxy struct {
 	ClientFingerprint string
 	PublicKey         string
 	ShortID           string
+	WebSocket         bool
 }
 
 func buildMihomoConfig(baseURL, token string) []byte {
@@ -571,8 +573,13 @@ rules:
 
 func buildMihomoProvider(state State, user *User) []byte {
 	var output, recommended bytes.Buffer
-	preferredID := user.RecommendedServerID
-	usedNames := make(map[string]int)
+	type entry struct {
+		proxy       mihomoProxy
+		recommended bool
+		webSocket   bool
+	}
+	var entries []entry
+	names := make(map[string]bool)
 	for _, server := range state.Servers {
 		if !userAllowsServer(*user, server) {
 			continue
@@ -581,26 +588,43 @@ func buildMihomoProvider(state State, user *User) []byte {
 		if !exists || link.Status != "ready" || link.URI == "" {
 			continue
 		}
-		name := serverDisplayName(server)
-		usedNames[name]++
-		if usedNames[name] > 1 {
-			name = fmt.Sprintf("%s (%d)", name, usedNames[name])
-		}
-		proxy, err := parseVLESSReality(link.URI, name)
+		proxy, err := parseVLESSReality(link.URI, serverDisplayName(server))
 		if err != nil {
 			continue
 		}
-		// Assign names in the original order so changing priority does not rename nodes.
-		if server.ID == preferredID {
-			writeMihomoProxy(&recommended, proxy)
-		} else {
-			writeMihomoProxy(&output, proxy)
+		// Apply the current fingerprint to links saved before it changed.
+		proxy.ClientFingerprint = realityClientFingerprint
+		proxy.Name = reserveProxyName(names, proxy.Name)
+		entries = append(entries, entry{proxy, server.ID == user.RecommendedServerID, link.WebSocket})
+	}
+	// Reserve the names of all existing TCP nodes before adding WebSocket variants.
+	for _, entry := range entries {
+		target := &output
+		if entry.recommended {
+			target = &recommended
+		}
+		writeMihomoProxy(target, entry.proxy)
+		if entry.webSocket {
+			proxy := entry.proxy
+			proxy.Name = reserveProxyName(names, proxy.Name+" · WS")
+			proxy.Port = 443
+			proxy.WebSocket = true
+			writeMihomoProxy(target, proxy)
 		}
 	}
 	if recommended.Len() == 0 && output.Len() == 0 {
 		return []byte("proxies: []\n")
 	}
 	return []byte("proxies:\n" + recommended.String() + output.String())
+}
+
+func reserveProxyName(names map[string]bool, base string) string {
+	name := base
+	for index := 2; names[name]; index++ {
+		name = fmt.Sprintf("%s (%d)", base, index)
+	}
+	names[name] = true
+	return name
 }
 
 func buildDirectRules() []byte {
@@ -645,7 +669,7 @@ func parseVLESSReality(raw, name string) (mihomoProxy, error) {
 	}
 	fingerprint := query.Get("fp")
 	if fingerprint == "" {
-		fingerprint = "chrome"
+		fingerprint = realityClientFingerprint
 	}
 	return mihomoProxy{
 		Name: name, Server: host, Port: port, UUID: uuid,
@@ -661,19 +685,30 @@ func writeMihomoProxy(output *bytes.Buffer, proxy mihomoProxy) {
     port: %d
     uuid: %s
     udp: true
-    flow: %s
     packet-encoding: xudp
     tls: true
     servername: %s
     client-fingerprint: %s
+`, yamlQuote(proxy.Name), yamlQuote(proxy.Server), proxy.Port, yamlQuote(proxy.UUID),
+		yamlQuote(proxy.ServerName), yamlQuote(proxy.ClientFingerprint))
+	if proxy.WebSocket {
+		fmt.Fprintf(output, `    network: ws
+    alpn: ["http/1.1"]
+    ws-opts:
+      path: %s
+      headers:
+        Host: %s
+`, yamlQuote(webSocketPath), yamlQuote(proxy.ServerName))
+		return
+	}
+	fmt.Fprintf(output, `    flow: %s
     reality-opts:
       public-key: %s
       short-id: %s
       support-x25519mlkem768: true
     encryption: ""
     network: tcp
-`, yamlQuote(proxy.Name), yamlQuote(proxy.Server), proxy.Port, yamlQuote(proxy.UUID), yamlQuote(proxy.Flow),
-		yamlQuote(proxy.ServerName), yamlQuote(proxy.ClientFingerprint), yamlQuote(proxy.PublicKey), yamlQuote(proxy.ShortID))
+`, yamlQuote(proxy.Flow), yamlQuote(proxy.PublicKey), yamlQuote(proxy.ShortID))
 }
 
 func yamlQuote(value string) string {

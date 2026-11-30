@@ -85,10 +85,34 @@ func TestMihomoSubscriptionAndProviders(t *testing.T) {
 	if strings.Contains(provider.Body.String(), "hidden") || strings.Contains(provider.Body.String(), "vless://") {
 		t.Fatal("proxy provider contains an unavailable or unconverted link")
 	}
+	if !strings.Contains(provider.Body.String(), `client-fingerprint: "firefox"`) {
+		t.Fatal("proxy provider does not emit Firefox for a saved Chrome link")
+	}
 	// New Xray REALITY servers reject ClientHello without the hybrid key share.
 	// Mihomo removes it unless it is explicitly enabled in the provider entry.
 	if !strings.Contains(provider.Body.String(), "      support-x25519mlkem768: true\n") {
 		t.Fatal("proxy provider does not enable the key share required by current Xray REALITY servers")
+	}
+	if strings.Contains(provider.Body.String(), "network: ws") {
+		t.Fatal("WebSocket published before server synchronization")
+	}
+	if err := app.store.Update(func(state *State) error {
+		link := state.Users[0].Links["one"]
+		link.WebSocket = true
+		state.Users[0].Links["one"] = link
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	provider = httptest.NewRecorder()
+	app.Handler().ServeHTTP(provider, httptest.NewRequest(http.MethodGet, "/subscribe/valid-token/proxies", nil))
+	tcp, ws, ok := strings.Cut(provider.Body.String(), `  - name: "Нидерланды · WS"`)
+	if provider.Code != http.StatusOK || !ok || !strings.Contains(tcp, "network: tcp") ||
+		!strings.Contains(ws, "network: ws") || !strings.Contains(ws, `path: "/vless-ws"`) ||
+		!strings.Contains(ws, `Host: "one.duckdns.org"`) || !strings.Contains(ws, "port: 443") ||
+		!strings.Contains(ws, `uuid: "11111111-1111-1111-1111-111111111111"`) ||
+		strings.Contains(ws, "reality-opts:") || strings.Contains(ws, "flow:") {
+		t.Fatal("wrong WebSocket companion node")
 	}
 
 	directRules := httptest.NewRecorder()

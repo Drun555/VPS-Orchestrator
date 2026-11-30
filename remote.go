@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ const runtimePath = "/opt/vps-reality/runtime"
 const nginxSitePath = "/etc/nginx/sites-available/vps-reality"
 const dropinPath = "/etc/systemd/system/xray.service.d/vps-reality.conf"
 const transactionPath = runtimePath + "/orchestrator-transaction"
+const webSocketPath = "/vless-ws"
+const webSocketPort = 18081
 
 type ServerManager interface {
 	Reconcile(context.Context, Server, []User, *JobReporter) (map[string]UserLink, error)
@@ -119,6 +122,9 @@ func parseXray(data []byte) (*xrayDocument, error) {
 func (d *xrayDocument) encode(clients []remoteClient, migration bool) ([]byte, error) {
 	d.settings["clients"], _ = json.Marshal(clients)
 	d.inbounds[d.index]["settings"], _ = json.Marshal(d.settings)
+	if err := d.configureWebSocket(clients); err != nil {
+		return nil, err
+	}
 	d.root["inbounds"], _ = json.Marshal(d.inbounds)
 	if migration {
 		// Only remove the API installed by the old bootstrap, never unrelated APIs.
@@ -136,6 +142,46 @@ func (d *xrayDocument) encode(clients []remoteClient, migration bool) ([]byte, e
 	return json.MarshalIndent(d.root, "", "  ")
 }
 
+func (d *xrayDocument) configureWebSocket(clients []remoteClient) error {
+	const tag = "vless-websocket"
+	wsClients := slices.Clone(clients)
+	for i := range wsClients {
+		wsClients[i].Flow = ""
+	}
+	data, err := json.Marshal(map[string]any{
+		"tag": tag, "listen": "127.0.0.1", "port": webSocketPort, "protocol": "vless",
+		"settings": map[string]any{"clients": wsClients, "decryption": "none"},
+		"streamSettings": map[string]any{
+			"network": "ws", "security": "none",
+			"wsSettings": map[string]string{"path": webSocketPath},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	var inbound map[string]json.RawMessage
+	if err := json.Unmarshal(data, &inbound); err != nil {
+		return err
+	}
+	index := -1
+	for i, existing := range d.inbounds {
+		var existingTag string
+		_ = json.Unmarshal(existing["tag"], &existingTag)
+		if existingTag == tag {
+			if index >= 0 {
+				return fmt.Errorf("duplicate managed WebSocket inbound")
+			}
+			index = i
+		}
+	}
+	if index >= 0 {
+		d.inbounds[index] = inbound
+	} else {
+		d.inbounds = append(d.inbounds, inbound)
+	}
+	return nil
+}
+
 func newClientUUID() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -146,7 +192,7 @@ func newClientUUID() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
 }
 func clientURI(server Server, id, email, publicKey, shortID string) string {
-	q := url.Values{"encryption": {"none"}, "flow": {"xtls-rprx-vision"}, "security": {"reality"}, "sni": {server.DuckDNSURL}, "fp": {"chrome"}, "pbk": {publicKey}, "sid": {shortID}, "type": {"tcp"}}
+	q := url.Values{"encryption": {"none"}, "flow": {"xtls-rprx-vision"}, "security": {"reality"}, "sni": {server.DuckDNSURL}, "fp": {realityClientFingerprint}, "pbk": {publicKey}, "sid": {shortID}, "type": {"tcp"}}
 	return (&url.URL{Scheme: "vless", User: url.User(id), Host: server.DuckDNSURL + ":443", RawQuery: q.Encode(), Fragment: email}).String()
 }
 
@@ -181,7 +227,7 @@ func chooseClients(server Server, users []User, existing []remoteClient, publicK
 			}
 		}
 		clients = append(clients, remoteClient{ID: id, Email: user.Email, Flow: "xtls-rprx-vision"})
-		links[user.ID] = UserLink{ServerID: server.ID, ClientID: id, URI: clientURI(server, id, user.Email, publicKey, shortID), Status: "ready", UpdatedAt: time.Now().UTC()}
+		links[user.ID] = UserLink{ServerID: server.ID, ClientID: id, URI: clientURI(server, id, user.Email, publicKey, shortID), WebSocket: true, Status: "ready", UpdatedAt: time.Now().UTC()}
 	}
 	return clients, links, nil
 }
@@ -200,8 +246,10 @@ func recoveryCommand() string {
  t=` + shellQuote(transactionPath) + `
  if [ -f "$t/pending" ]; then
   cp -p "$t/xray" ` + xrayConfigPath + `
-  if [ -f "$t/migration" ]; then
+  if [ -f "$t/nginx-change" ] || [ -f "$t/migration" ]; then
    cp -p "$t/nginx" ` + nginxSitePath + `
+  fi
+  if [ -f "$t/migration" ]; then
    cp -p "$t/dropin" ` + dropinPath + `
   fi
   systemctl daemon-reload
@@ -238,7 +286,12 @@ func reconcileRemote(r remoteCommand, server Server, users []User, reporter *Job
 		return nil, err
 	}
 	existing := document.clients
-	var nginx, dropin []byte
+	nginxBefore, err := readRemote(r, nginxSitePath)
+	if err != nil {
+		return nil, err
+	}
+	nginx := nginxBefore
+	var dropin []byte
 	if migration {
 		reporter.Log("%s: миграция на SSH с сохранением UUID…", server.DuckDNSURL)
 		legacy, err := readRemote(r, runtimePath+"/clients.json")
@@ -252,7 +305,7 @@ func reconcileRemote(r remoteCommand, server Server, users []User, reporter *Job
 			return nil, fmt.Errorf("invalid legacy client database")
 		}
 		existing = append(existing, records.Clients...)
-		nginx, err = readRemote(r, nginxSitePath)
+		nginx, err = removeLegacyLocations(nginx)
 		if err != nil {
 			return nil, err
 		}
@@ -261,6 +314,11 @@ func reconcileRemote(r remoteCommand, server Server, users []User, reporter *Job
 			return nil, err
 		}
 	}
+	nginx, err = configureNginxWebSocket(nginx, server.DuckDNSURL)
+	if err != nil {
+		return nil, err
+	}
+	nginxChanged := !bytes.Equal(nginxBefore, nginx)
 	publicKey, err := readRemote(r, runtimePath+"/reality-public-key")
 	if err != nil {
 		return nil, err
@@ -283,7 +341,7 @@ func reconcileRemote(r remoteCommand, server Server, users []User, reporter *Job
 	var before, after any
 	_ = json.Unmarshal(raw, &before)
 	_ = json.Unmarshal(config, &after)
-	if !migration && reflect.DeepEqual(before, after) {
+	if !migration && !nginxChanged && reflect.DeepEqual(before, after) {
 		if _, err := r.Run("set -eu; systemctl is-active --quiet xray; systemctl is-active --quiet nginx", nil); err != nil {
 			return nil, fmt.Errorf("service health check: %w", err)
 		}
@@ -304,15 +362,13 @@ func reconcileRemote(r remoteCommand, server Server, users []User, reporter *Job
 	if _, err = r.Run("/usr/local/bin/xray run -test -format json -config "+shellQuote(stage+"/config.json")+" >/dev/null 2>&1", nil); err != nil {
 		return nil, fmt.Errorf("Xray rejected configuration: %w", err)
 	}
-	if migration {
-		nginx, err = removeLegacyLocations(nginx)
-		if err != nil {
-			return nil, err
-		}
-		dropin = bytes.ReplaceAll(dropin, []byte("ExecStartPost=/opt/vps-reality/scripts/sync-users.sh"), nil)
+	if nginxChanged {
 		if err = writeRemote(r, stage+"/nginx", nginx); err != nil {
 			return nil, err
 		}
+	}
+	if migration {
+		dropin = bytes.ReplaceAll(dropin, []byte("ExecStartPost=/opt/vps-reality/scripts/sync-users.sh"), nil)
 		if err = writeRemote(r, stage+"/dropin", dropin); err != nil {
 			return nil, err
 		}
@@ -320,7 +376,7 @@ func reconcileRemote(r remoteCommand, server Server, users []User, reporter *Job
 	for _, capture := range beforeChange {
 		capture()
 	}
-	if _, err = r.Run(transactionCommand(stage, migration), nil); err != nil {
+	if _, err = r.Run(transactionCommand(stage, migration, nginxChanged), nil); err != nil {
 		_, rollbackErr := r.Run(recoveryCommand(), nil)
 		if rollbackErr != nil {
 			return nil, fmt.Errorf("apply failed; rollback requires retry: %w", rollbackErr)
@@ -333,17 +389,21 @@ func reconcileRemote(r remoteCommand, server Server, users []User, reporter *Job
 	return links, nil
 }
 
-func transactionCommand(stage string, migration bool) string {
+func transactionCommand(stage string, migration, nginxChanged bool) string {
 	command := `set -eu
  umask 077
  t=` + shellQuote(transactionPath) + `
  mkdir -p "$t"
  cp -p ` + xrayConfigPath + ` "$t/xray"
- rm -f "$t/migration"
+ rm -f "$t/migration" "$t/nginx-change"
  `
-	if migration {
+	if migration || nginxChanged {
 		command += `cp -p ` + nginxSitePath + ` "$t/nginx"
- cp -p ` + dropinPath + ` "$t/dropin"
+ touch "$t/nginx-change"
+ `
+	}
+	if migration {
+		command += `cp -p ` + dropinPath + ` "$t/dropin"
  touch "$t/migration"
  # Keep the first pre-migration backup for manual rollback as well.
  if [ ! -d ` + runtimePath + `/pre-ssh-migration ]; then
@@ -358,12 +418,15 @@ func transactionCommand(stage string, migration bool) string {
  chmod --reference=` + xrayConfigPath + ` ` + shellQuote(stage+"/config.json") + `
  mv -f ` + shellQuote(stage+"/config.json") + ` ` + xrayConfigPath + `
  `
-	if migration {
+	if nginxChanged {
 		command += `cat ` + shellQuote(stage+"/nginx") + ` > ` + nginxSitePath + `
- cat ` + shellQuote(stage+"/dropin") + ` > ` + dropinPath + `
  nginx -t >/dev/null 2>&1
- systemctl daemon-reload
  systemctl reload nginx
+ `
+	}
+	if migration {
+		command += `cat ` + shellQuote(stage+"/dropin") + ` > ` + dropinPath + `
+ systemctl daemon-reload
  `
 	}
 	command += `systemctl restart xray
@@ -380,6 +443,41 @@ func transactionCommand(stage string, migration bool) string {
  `
 	}
 	return command
+}
+
+func configureNginxWebSocket(data []byte, domain string) ([]byte, error) {
+	route := fmt.Sprintf(`
+    location = %s {
+        proxy_pass http://127.0.0.1:%d;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+    }
+`, webSocketPath, webSocketPort)
+	lines := strings.Split(string(data), "\n")
+	var serverNameLine = -1
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "server_name" && fields[1] == domain+";" {
+			if serverNameLine >= 0 {
+				return nil, fmt.Errorf("multiple managed Nginx server names")
+			}
+			serverNameLine = i
+		}
+	}
+	if serverNameLine < 0 {
+		return nil, fmt.Errorf("managed Nginx server name not found")
+	}
+	// Match the entire managed block next to the server name to avoid adding it twice.
+	rest := strings.Join(lines[serverNameLine+1:], "\n")
+	if strings.HasPrefix(rest, route+"\n") {
+		return data, nil
+	}
+	lines = slices.Insert(lines, serverNameLine+1, route)
+	return []byte(strings.Join(lines, "\n")), nil
 }
 
 // Remove only the three known management locations; retain the camouflage site and custom configuration.

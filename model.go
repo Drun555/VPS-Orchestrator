@@ -57,6 +57,7 @@ type UserLink struct {
 	ServerID  string    `json:"server_id"`
 	ClientID  string    `json:"client_id,omitempty"`
 	URI       string    `json:"uri,omitempty"`
+	WebSocket bool      `json:"websocket,omitempty"`
 	Status    string    `json:"status"`
 	LastError string    `json:"last_error,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
